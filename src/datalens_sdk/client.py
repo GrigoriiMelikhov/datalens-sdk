@@ -97,7 +97,7 @@ from datalens_sdk.domain.html_page import (
     HtmlPage,
     HtmlPageCreate,
 )
-from datalens_sdk.domain.lakehouse_job import LakehouseJobCreate
+from datalens_sdk.domain.lakehouse_job import LakehouseJob, LakehouseJobCreate, LakehouseJobListOptions
 from datalens_sdk.domain.lakehouse_operation import LakehouseOperation
 from datalens_sdk.domain.license import (
     License,
@@ -836,6 +836,7 @@ class YCGetNamespace(GetNamespace):
         self,
         *,
         sql_query_operations: SqlQueryOperations,
+        lakehouse_job_operations: LakehouseJobOperations,
         lakehouse_operation_operations: LakehouseOperationOperations,
         spark_cluster_operations: SparkClusterOperations,
         spark_application_operations: SparkApplicationOperations,
@@ -862,6 +863,7 @@ class YCGetNamespace(GetNamespace):
             workbook_operations=workbook_operations,
         )
         self._sql_query_operations = sql_query_operations
+        self._lakehouse_job_operations = lakehouse_job_operations
         self._lakehouse_operation_operations = lakehouse_operation_operations
         self._spark_cluster_operations = spark_cluster_operations
         self._spark_application_operations = spark_application_operations
@@ -911,6 +913,10 @@ class YCGetNamespace(GetNamespace):
             by_id, cloud_environment_id=cloud_environment_id
         )
 
+    def lakehouse_job(self, *, by_id: str) -> LakehouseJob:
+        """Get a Job by the public ID returned by creation."""
+        return self._lakehouse_job_operations.get_lakehouse_job(by_id)
+
     def lakehouse_operation(self, *, by_id: str) -> LakehouseOperation:
         if not isinstance(by_id, str) or not by_id:
             raise DataLensValidationError("by_id must be a non-empty string")
@@ -942,6 +948,7 @@ class YCListNamespace(ListNamespace):
     def __init__(
         self,
         *,
+        lakehouse_job_operations: LakehouseJobOperations,
         spark_cluster_operations: SparkClusterOperations,
         spark_application_operations: SparkApplicationOperations,
         trino_cluster_operations: TrinoClusterOperations,
@@ -949,12 +956,25 @@ class YCListNamespace(ListNamespace):
         cloud_environment_operations: CloudEnvironmentOperations,
         cloud_environment_storage_operations: CloudEnvironmentStorageOperations,
     ) -> None:
+        self._lakehouse_job_operations = lakehouse_job_operations
         self._spark_cluster_operations = spark_cluster_operations
         self._spark_application_operations = spark_application_operations
         self._trino_cluster_operations = trino_cluster_operations
         self._rest_catalog_operations = rest_catalog_operations
         self._cloud_environment_operations = cloud_environment_operations
         self._cloud_environment_storage_operations = cloud_environment_storage_operations
+
+    def lakehouse_jobs(
+        self,
+        *,
+        collection: EntryLocation | str,
+        page_size: int = 10,
+        page_token: str | None = None,
+    ) -> Pager[LakehouseJob]:
+        """Iterate Jobs in a collection, fetching 1 to 100 Jobs per page."""
+        return self._lakehouse_job_operations.list_lakehouse_jobs(
+            LakehouseJobListOptions.create(collection=collection, page_size=page_size, page_token=page_token)
+        )
 
     def bucket_objects(
         self,
@@ -1547,6 +1567,11 @@ class DataLensClientYC(DataLensClientBase):
             api=LakehouseOperationAPI(self._http),
             dto_module=cast(LakehouseOperationDtoModule, dto_module),
         )
+        lakehouse_job_service = LakehouseJobService(
+            api=LakehouseJobAPI(LakehouseJobHTTPClient(self._http), read_client=self._http),
+            lakehouse_operations=lakehouse_operation_service,
+            dto_module=cast(LakehouseOperationDtoModule, dto_module),
+        )
         trino_cluster_service = TrinoClusterService(
             installation=self.INSTALLATION,
             api=TrinoClusterAPI(self._http),
@@ -1583,11 +1608,7 @@ class DataLensClientYC(DataLensClientBase):
         )
         return (
             YCCreateNamespace(
-                lakehouse_job_operations=LakehouseJobService(
-                    api=LakehouseJobAPI(LakehouseJobHTTPClient(self._http)),
-                    lakehouse_operations=lakehouse_operation_service,
-                    dto_module=cast(LakehouseOperationDtoModule, dto_module),
-                ),
+                lakehouse_job_operations=lakehouse_job_service,
                 rest_catalog_operations=rest_catalog_service,
                 sql_query_operations=sql_query_service,
                 trino_cluster_operations=trino_cluster_service,
@@ -1611,6 +1632,7 @@ class DataLensClientYC(DataLensClientBase):
                 ql_chart_factory=deps.ql_chart_factory,
             ),
             YCGetNamespace(
+                lakehouse_job_operations=lakehouse_job_service,
                 sql_query_operations=sql_query_service,
                 lakehouse_operation_operations=lakehouse_operation_service,
                 spark_cluster_operations=spark_cluster_service,
@@ -1628,6 +1650,7 @@ class DataLensClientYC(DataLensClientBase):
                 workbook_operations=deps.workbook_operations,
             ),
             YCListNamespace(
+                lakehouse_job_operations=lakehouse_job_service,
                 spark_cluster_operations=spark_cluster_service,
                 spark_application_operations=spark_application_service,
                 trino_cluster_operations=trino_cluster_service,

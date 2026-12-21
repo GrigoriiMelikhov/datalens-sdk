@@ -7,6 +7,9 @@
 - Add `client.create.lakehouse_job(...)` on Yandex Cloud for creating a Job
   from YAML with local files and Python modules. Use `build()` to get its
   operation or `build_and_wait()` to get the Job and operation IDs.
+- Read a Yandex Cloud Job including its YAML and file metadata with
+  `client.get.lakehouse_job(by_id=...)`. Iterate over a collection with
+  `client.list.lakehouse_jobs(collection=...)` or resume from a page token.
 
 ### Fixed
 

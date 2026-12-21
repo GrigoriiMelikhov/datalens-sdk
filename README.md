@@ -404,6 +404,48 @@ Use `build()` instead to receive a bound `LakehouseOperation` immediately after
 submission. Call its `wait()` and check `error` before reading `response`.
 Each call to either builder method starts a new submission with a fresh key.
 
+## Get and list Lakehouse Jobs
+
+On Yandex Cloud, use the Job ID returned by `build_and_wait()` to retrieve
+the original YAML and file metadata. The endpoint must support
+`getLakehouseJob` and `listLakehouseJobs`, which are not yet in the bundled
+OpenAPI specification.
+
+```python
+from datalens_sdk import DataLensClientYC
+
+with DataLensClientYC() as client:
+    job = client.get.lakehouse_job(by_id="<job-id>")
+    for file in job.files:
+        print(file.path, file.alias, file.size_bytes, file.compression_type)
+
+    for item in client.list.lakehouse_jobs(collection="<collection-id>"):
+        print(item.id, item.name)
+```
+
+`job.yaml_config` contains the original YAML and may include secrets.
+`job.raw` preserves the full response. Use `job.refresh()` to fetch the Job again.
+
+The pager accepts a collection ID or `EntryLocation.collection(...)` and
+fetches 10 Jobs per page by default. Set `page_size` to an integer from 1 to 100.
+Iteration follows continuation tokens even when a page has no Jobs.
+
+To read just one page, call `next(pager.pages())`. Resume with the same
+collection and page size if `page.next_page_token` is nonempty.
+
+```python
+with DataLensClientYC() as client:
+    pager = client.list.lakehouse_jobs(collection="<collection-id>", page_size=20)
+    page = next(pager.pages())
+    print([job.id for job in page.items])
+    if page.next_page_token:
+        remaining = client.list.lakehouse_jobs(
+            collection="<collection-id>", page_size=20, page_token=page.next_page_token
+        )
+        for job in remaining:
+            print(job.id)
+```
+
 ## Examples
 
 Runnable Yandex Cloud examples are available in [`examples/`](examples/):

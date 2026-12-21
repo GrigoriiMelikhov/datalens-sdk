@@ -47,8 +47,10 @@ from datalens_sdk import (
     HtmlPageCreate,
     HtmlPageUpdate,
     JsonValue,
+    LakehouseJob,
     LakehouseJobCreate,
     LakehouseJobCreated,
+    LakehouseJobFile,
     LakehouseOperation,
     LakehouseOperationError,
     LakehouseTimestamp,
@@ -1053,7 +1055,7 @@ def test_sql_query_builders_parameters_and_run_results_are_visible_to_static_too
                 assert_type(statement.database_message, str | None)
 
 
-def test_lakehouse_job_creation_is_typed_for_yandex_cloud() -> None:
+def test_lakehouse_jobs_are_typed_for_yandex_cloud() -> None:
     with DataLensClientYC(auth=None, transport=_transport()) as client:
         builder = client.create.lakehouse_job(
             config="job.yaml",
@@ -1065,6 +1067,14 @@ def test_lakehouse_job_creation_is_typed_for_yandex_cloud() -> None:
         if TYPE_CHECKING:
             assert_type(builder.build(), LakehouseOperation)
             assert_type(builder.build_and_wait(), LakehouseJobCreated)
+            job = client.get.lakehouse_job(by_id="job")
+            assert_type(job, LakehouseJob)
+            assert_type(job.refresh(), LakehouseJob)
+            assert_type(job.created_at, LakehouseTimestamp)
+            assert_type(job.files, tuple[LakehouseJobFile, ...])
+            pager = client.list.lakehouse_jobs(collection="collection-1")
+            assert_type(pager, Pager[LakehouseJob])
+            assert_type(next(pager.pages()), Page[LakehouseJob])
 
 
 def test_lakehouse_operation_surface_is_visible_to_static_tools() -> None:
