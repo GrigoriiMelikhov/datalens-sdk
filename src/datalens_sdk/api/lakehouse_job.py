@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 import time
 
 from pydantic import ValidationError
@@ -174,7 +174,13 @@ class LakehouseJobService(LakehouseJobOperations):
         deadline = time.monotonic() + seconds
         with job_credential_scope():
             operation = self._execute(spec, deadline)
-            return LakehouseJobExecution.from_operation(self._wait(operation, deadline, executing=True))
+            result = self._wait(
+                operation,
+                deadline,
+                ready=LakehouseJobExecution.ready,
+                on_error=lambda op: LakehouseJobExecutionError(op, "Cannot check Job execution"),
+            )
+            return LakehouseJobExecution.from_operation(result)
 
     def _execute(
         self,
@@ -188,8 +194,79 @@ class LakehouseJobService(LakehouseJobOperations):
             if exc.operation_id is not None:
                 raise LakehouseJobExecutionError(exc.operation_id, "Invalid Execute operation") from exc
             raise LakehouseJobSubmissionError(spec.idempotency_key) from exc
+        except TimeoutError:
+            # Time expired between attempts with no possible acceptance (HTTP 429).
+            raise DataLensJobTimeoutError("Lakehouse Job execution submission timed out") from None
+
+    def _operation(
+        self,
+        raw: dict[str, object],
+        rpc: JobRPC,
+        *,
+        expected_id: str | None = None,
+    ) -> LakehouseOperation:
+        operation_id = self._validate_operation_id(raw.get("id"), expected_id, rpc)
+        try:
+            return LakehouseOperationConverter.to_operation(
+                raw, operations=self._operations, operation=rpc.action, dto_module=self._dto_module
+            )
+        except (ValidationError, InvalidResponseError):
+            raise translate_invalid_response_error(
+                operation=rpc.action, reason="invalid operation", operation_id=operation_id
+            ) from None
+
+    @staticmethod
+    def _validate_operation_id(
+        operation_id: object,
+        expected_id: str | None,
+        rpc: JobRPC,
+    ) -> str:
+        if not isinstance(operation_id, str) or not operation_id.strip():
+            raise translate_invalid_response_error(
+                operation=rpc.action, reason="missing operation ID", operation_id=expected_id
+            )
+        if expected_id is not None and operation_id != expected_id:
+            raise translate_invalid_response_error(
+                operation=rpc.action,
+                reason="response ID does not match requested operation ID",
+                operation_id=expected_id,
+            )
+        return operation_id
+
+    def _wait(
+        self,
+        operation: LakehouseOperation,
+        deadline: float,
+        *,
+        ready: Callable[[LakehouseOperation], bool],
+        on_error: Callable[[LakehouseOperation], DataLensError],
+    ) -> LakehouseOperation:
+        timeout = max(0.0, deadline - time.monotonic())
+        try:
+            while not ready(operation):
+                time.sleep(min(1.0, remaining(deadline)))
+                operation = self._poll(operation.id, deadline)
         except TimeoutError as exc:
-            raise LakehouseJobSubmissionError(spec.idempotency_key) from exc
+            raise DataLensOperationTimeoutError(
+                operation_id=operation.id, timeout=timeout, last_operation=operation
+            ) from exc
+        except Exception as exc:
+            # Custom error transformers may return exceptions outside the SDK hierarchy.
+            raise on_error(operation) from exc
+        return operation
+
+    def _poll(
+        self,
+        operation_id: str,
+        deadline: float,
+    ) -> LakehouseOperation:
+        try:
+            dto = LakehouseOperationConverter.from_domain_get(operation_id, dto_module=self._dto_module)
+        except ValidationError:
+            raise translate_invalid_response_error(
+                operation="getLakehouseOperation", reason="invalid operation ID"
+            ) from None
+        return self._operation(self._api.poll(dto.to_payload(), deadline), JobRPC.POLL, expected_id=operation_id)
 
     def create_lakehouse_job(
         self,
@@ -203,7 +280,14 @@ class LakehouseJobService(LakehouseJobOperations):
                 operation = self._create(spec, deadline)
             except TimeoutError:
                 raise DataLensJobTimeoutError("Lakehouse Job submission timed out") from None
-            return self._wait(operation, deadline) if wait else operation
+            if not wait:
+                return operation
+            return self._wait(
+                operation,
+                deadline,
+                ready=lambda op: op.done,
+                on_error=lambda op: LakehouseJobCreationError(op, "Cannot check Job creation"),
+            )
 
     def _create(
         self,
@@ -248,76 +332,3 @@ class LakehouseJobService(LakehouseJobOperations):
         if snapshot is None:
             raise translate_invalid_response_error(operation="createLakehouseJob", reason="unknown file SHA-256")
         self._api.upload(instruction, snapshot, deadline)
-
-    def _operation(
-        self,
-        raw: dict[str, object],
-        rpc: JobRPC,
-        *,
-        expected_id: str | None = None,
-    ) -> LakehouseOperation:
-        operation_id = self._validate_operation_id(raw.get("id"), expected_id, rpc)
-        try:
-            return LakehouseOperationConverter.to_operation(
-                raw, operations=self._operations, operation=rpc.action, dto_module=self._dto_module
-            )
-        except (ValidationError, InvalidResponseError):
-            raise translate_invalid_response_error(
-                operation=rpc.action, reason="invalid operation", operation_id=operation_id
-            ) from None
-
-    @staticmethod
-    def _validate_operation_id(
-        operation_id: object,
-        expected_id: str | None,
-        rpc: JobRPC,
-    ) -> str:
-        if not isinstance(operation_id, str) or not operation_id.strip():
-            raise translate_invalid_response_error(
-                operation=rpc.action, reason="missing operation ID", operation_id=expected_id
-            )
-        if expected_id is not None and operation_id != expected_id:
-            raise translate_invalid_response_error(
-                operation=rpc.action,
-                reason="response ID does not match requested operation ID",
-                operation_id=expected_id,
-            )
-        return operation_id
-
-    def _wait(
-        self,
-        operation: LakehouseOperation,
-        deadline: float,
-        *,
-        executing: bool = False,
-    ) -> LakehouseOperation:
-        timeout = max(0.0, deadline - time.monotonic())
-        try:
-            while not operation.done:
-                if executing and LakehouseJobExecution.ready(operation):
-                    break
-                time.sleep(min(1.0, remaining(deadline)))
-                operation = self._poll(operation.id, deadline)
-        except TimeoutError as exc:
-            raise DataLensOperationTimeoutError(
-                operation_id=operation.id, timeout=timeout, last_operation=operation
-            ) from exc
-        except Exception as exc:
-            # Custom error transformers may return exceptions outside the SDK hierarchy.
-            if executing:
-                raise LakehouseJobExecutionError(operation, "Cannot check Job execution") from exc
-            raise LakehouseJobCreationError(operation, "Cannot check Job creation") from exc
-        return operation
-
-    def _poll(
-        self,
-        operation_id: str,
-        deadline: float,
-    ) -> LakehouseOperation:
-        try:
-            dto = LakehouseOperationConverter.from_domain_get(operation_id, dto_module=self._dto_module)
-        except ValidationError:
-            raise translate_invalid_response_error(
-                operation="getLakehouseOperation", reason="invalid operation ID"
-            ) from None
-        return self._operation(self._api.poll(dto.to_payload(), deadline), JobRPC.POLL, expected_id=operation_id)

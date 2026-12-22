@@ -2394,10 +2394,77 @@ def test_execute_rejects_mismatched_poll_id() -> None:
     assert isinstance(error.value.__cause__, InvalidResponseError)
 
 
-def test_rate_limit_alone_does_not_report_uncertain_submission() -> None:
-    with _client(lambda _: httpx.Response(429)) as client, pytest.raises(DataLensAPIError) as error:
-        client.execute.lakehouse_job(job_id="job-1", timeout=0.5)
-    assert error.value.context.status_code == 429
+@pytest.mark.usefixtures("clock")
+def test_execute_retains_key_when_retry_cannot_authenticate() -> None:
+    requests: list[bytes] = []
+    headers = [*_auth_headers("execute-key"), FileNotFoundError("missing credentials")]
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request.content)
+        raise httpx.ReadError("response lost")
+
+    with (
+        patch.object(StaticYCIAMAuthProvider, "get_headers", side_effect=headers),
+        _client(handle) as client,
+        pytest.raises(LakehouseJobSubmissionError) as error,
+    ):
+        client.execute.lakehouse_job(job_id="job-1")
+    assert len(requests) == 1
+    assert error.value.idempotency_key == json.loads(requests[0])["idempotencyKey"]
+    assert isinstance(error.value.__cause__, FileNotFoundError)
+
+
+def test_execute_does_not_retry_initial_credential_failure() -> None:
+    with (
+        patch.object(StaticYCIAMAuthProvider, "get_headers", side_effect=FileNotFoundError()) as auth,
+        _client(lambda _: pytest.fail("unexpected request")) as client,
+        pytest.raises(FileNotFoundError),
+    ):
+        client.execute.lakehouse_job(job_id="job-1")
+    auth.assert_called_once()
+
+
+@pytest.mark.usefixtures("clock")
+@pytest.mark.parametrize("failure", [OSError, TimeoutError])
+def test_execute_retries_incomplete_success_with_same_key(failure: type[OSError]) -> None:
+    requests: list[bytes] = []
+
+    def chunks() -> Iterator[bytes]:
+        yield b'{"id":'
+        raise failure("response interrupted")
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request.content)
+        if len(requests) == 1:
+            return httpx.Response(200, stream=_Stream(chunks()))
+        return httpx.Response(200, json=_RUNNING)
+
+    with _client(handle) as client:
+        assert client.execute.lakehouse_job(job_id="job-1") == LakehouseJobExecution("instance", "op")
+    assert requests == [requests[0]] * 2
+    assert time.monotonic() == 1.0
+
+
+@pytest.mark.usefixtures("clock")
+@pytest.mark.parametrize("first", [429, 503])
+def test_execute_rate_limit_waits_for_deadline(first: int) -> None:
+    attempts: list[float] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        attempts.append(time.monotonic())
+        return httpx.Response(first if len(attempts) == 1 else 429)
+
+    with _client(handle) as client:
+        if first == 429:
+            with pytest.raises(DataLensJobTimeoutError) as timeout:
+                client.execute.lakehouse_job(job_id="job-1", timeout=2, idempotency_key=_KEY)
+            assert _KEY not in str(timeout.value)
+        else:
+            with pytest.raises(LakehouseJobSubmissionError) as error:
+                client.execute.lakehouse_job(job_id="job-1", timeout=2, idempotency_key=_KEY)
+            assert error.value.idempotency_key == _KEY
+    assert attempts == [0, 1]
+    assert time.monotonic() == 2
 
 
 @pytest.mark.usefixtures("clock")

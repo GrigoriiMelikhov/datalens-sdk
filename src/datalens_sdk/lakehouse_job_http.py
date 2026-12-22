@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import json
 import time
@@ -14,6 +14,7 @@ import httpx
 
 from datalens_sdk._job_deadline import remaining
 from datalens_sdk._job_http_limits import (
+    JobResponseReadError,
     ResponseLimits,
     close_response,
     run_until,
@@ -60,12 +61,27 @@ class JobRPC(Enum):
         self.upload_challenge_max_bytes = upload_challenge_max_bytes
 
 
-@dataclass(frozen=True)
+@dataclass
 class _JobRequest:
     rpc: JobRPC
     payload: Mapping[str, object]
     deadline: float
     accept: ResponseAcceptancePredicate | None = None
+    recovery_key: str | None = field(default=None, init=False, repr=False)
+
+    def record_failure(self, error: Exception) -> None:
+        # A later local failure or rejection cannot rule out an earlier launch.
+        if self.rpc is JobRPC.EXECUTE and self._may_have_launched(error):
+            self.recovery_key = str(self.payload["idempotencyKey"])
+
+    @staticmethod
+    def _may_have_launched(error: Exception) -> bool:
+        if isinstance(error, (DataLensTransportError, InvalidResponseError, TimeoutError)):
+            return True
+        if isinstance(error, DataLensAPIError):
+            status = error.context.status_code
+            return status == 408 or 500 <= status < 600
+        return False
 
     @property
     def is_job_read(self) -> bool:
@@ -97,36 +113,30 @@ class LakehouseJobHTTPClient:
         *,
         accept: ResponseAcceptancePredicate | None = None,
     ) -> dict[str, object]:
-        return self._call_with_retry(_JobRequest(rpc, payload, deadline, accept))
+        request = _JobRequest(rpc, payload, deadline, accept)
+        try:
+            return self._call_with_retry(request)
+        except Exception as exc:
+            if request.recovery_key is not None:
+                raise LakehouseJobSubmissionError(request.recovery_key) from exc
+            raise
 
     def _call_with_retry(self, request: _JobRequest) -> dict[str, object]:
         delay = request.rpc.initial_retry_delay
         attempt = 1
-        uncertain = False
         while True:
             try:
                 return self._attempt(request, attempt)
-            except (DataLensTransportError, DataLensAPIError) as exc:
-                if request.rpc is JobRPC.EXECUTE:
-                    # A later rejection cannot rule out a launch on an earlier attempt.
-                    uncertain = uncertain or self._may_have_launched(exc)
-                    if not uncertain and delay is not None and delay >= request.deadline - time.monotonic():
-                        raise self._failure(exc) from None
+            except (DataLensTransportError, DataLensAPIError, TimeoutError) as exc:
+                request.record_failure(exc)
+                if isinstance(exc, TimeoutError):
+                    raise
                 if delay is None or not self._retryable(exc):
-                    failure = self._failure(exc)
-                    if uncertain:
-                        raise LakehouseJobSubmissionError(str(request.payload["idempotencyKey"])) from failure
-                    raise failure from None
+                    raise self._failure(exc) from None
             time.sleep(min(delay, remaining(request.deadline)))
+            remaining(request.deadline)
             delay = min(2 * delay, 10.0)
             attempt += 1
-
-    @staticmethod
-    def _may_have_launched(error: DataLensTransportError | DataLensAPIError) -> bool:
-        if isinstance(error, (DataLensTransportError, InvalidResponseError)):
-            return True
-        status = error.context.status_code
-        return status == 408 or 500 <= status < 600
 
     def _attempt(
         self,
@@ -141,9 +151,8 @@ class LakehouseJobHTTPClient:
             elif isinstance(exc, OSError):
                 # Local failures (e.g. loading credentials) must not trigger submission retries.
                 raise
-            raise DataLensTransportError(
-                method="POST", url=request.path, attempts=attempt, reason=type(exc).__name__
-            ) from None
+            reason = str(exc) if isinstance(exc, JobResponseReadError) else type(exc).__name__
+            raise DataLensTransportError(method="POST", url=request.path, attempts=attempt, reason=reason) from None
         raw = self._decode(request, response, attempt)
         # A complete operation received in time takes precedence over a timeout
         # during decoding. The waiter checks the deadline before the next poll.

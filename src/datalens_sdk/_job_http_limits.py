@@ -129,6 +129,10 @@ class _ResponseProgress:
             _start(None, self.close)
 
 
+class JobResponseReadError(httpx.ReadError):
+    """I/O failed after receiving response headers, outside credential loading."""
+
+
 @dataclass(frozen=True)
 class ResponseLimits:
     deadline: float
@@ -179,12 +183,14 @@ class ResponseLimits:
         remaining(self.deadline)
         try:
             return self._collect(response, limit, progress)
-        except (httpx.HTTPError, OSError):
-            if response.is_success:
-                raise
-            # A missing error body must not turn a known 400 into a retry.
+        except (httpx.HTTPError, OSError) as exc:
             remaining(self.deadline)
-            return None
+            if not response.is_success:
+                # A missing error body must not turn a known 400 into a retry.
+                return None
+            if isinstance(exc, OSError):
+                raise JobResponseReadError(type(exc).__name__) from None
+            raise
 
     def _body_limit(
         self,

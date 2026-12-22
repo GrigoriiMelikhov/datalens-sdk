@@ -498,6 +498,8 @@ and reuses it on transient submission failures. To supply your own key, pass
 - If submission is uncertain, `LakehouseJobSubmissionError.idempotency_key`
   lets you retry the same Job and overrides in the same organization. Use a
   new key for each independent run.
+- If every attempt is rate-limited (HTTP 429), the SDK raises
+  `DataLensJobTimeoutError` when the submission budget expires.
 - Once the operation ID is known, `DataLensOperationTimeoutError` exposes
   `operation_id` and `last_operation`. Call `last_operation.refresh()` to
   check again without resubmitting.

@@ -163,9 +163,7 @@ class LakehouseJob:
         timeout: float = 30.0,
     ) -> LakehouseJobExecution:
         """Launch this Job and wait only for its JobInstance ID."""
-        if self._operations is None:
-            raise DataLensConfigurationError("Lakehouse Job is not bound to client operations")
-        return self._operations.execute_lakehouse_job(
+        return self._require_operations().execute_lakehouse_job(
             LakehouseJobExecuteSpec.create(
                 job_id=self.id,
                 compute_specifications=compute_specifications,
@@ -175,10 +173,13 @@ class LakehouseJob:
             )
         )
 
-    def refresh(self, *, timeout: float = DEFAULT_JOB_READ_TIMEOUT) -> LakehouseJob:
+    def _require_operations(self) -> LakehouseJobOperations:
         if self._operations is None:
             raise DataLensConfigurationError("Lakehouse Job is not bound to client operations")
-        return self._operations.get_lakehouse_job(self.id, timeout=timeout)
+        return self._operations
+
+    def refresh(self, *, timeout: float = DEFAULT_JOB_READ_TIMEOUT) -> LakehouseJob:
+        return self._require_operations().get_lakehouse_job(self.id, timeout=timeout)
 
 
 @dataclass(frozen=True, slots=True)
