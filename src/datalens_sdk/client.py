@@ -841,7 +841,7 @@ class YCGetNamespace(GetNamespace):
         self,
         *,
         sql_query_operations: SqlQueryOperations,
-        lakehouse_job_operations: LakehouseJobOperations,
+        lakehouse_job_operations: LakehouseJobOperations | None = None,
         lakehouse_operation_operations: LakehouseOperationOperations,
         spark_cluster_operations: SparkClusterOperations,
         spark_application_operations: SparkApplicationOperations,
@@ -925,6 +925,8 @@ class YCGetNamespace(GetNamespace):
         timeout: float = DEFAULT_JOB_READ_TIMEOUT,
     ) -> LakehouseJob:
         """Get a Job by the public ID returned by creation."""
+        if self._lakehouse_job_operations is None:
+            raise DataLensConfigurationError("Lakehouse Job operations are not configured")
         return self._lakehouse_job_operations.get_lakehouse_job(by_id, timeout=timeout)
 
     def lakehouse_operation(self, *, by_id: str) -> LakehouseOperation:
@@ -958,7 +960,7 @@ class YCListNamespace(ListNamespace):
     def __init__(
         self,
         *,
-        lakehouse_job_operations: LakehouseJobOperations,
+        lakehouse_job_operations: LakehouseJobOperations | None = None,
         spark_cluster_operations: SparkClusterOperations,
         spark_application_operations: SparkApplicationOperations,
         trino_cluster_operations: TrinoClusterOperations,
@@ -983,6 +985,8 @@ class YCListNamespace(ListNamespace):
         timeout: float = DEFAULT_JOB_READ_TIMEOUT,
     ) -> Pager[LakehouseJob]:
         """Iterate Jobs in a collection with a separate timeout for each page."""
+        if self._lakehouse_job_operations is None:
+            raise DataLensConfigurationError("Lakehouse Job operations are not configured")
         return self._lakehouse_job_operations.list_lakehouse_jobs(
             LakehouseJobListOptions.create(
                 collection=collection, page_size=page_size, page_token=page_token, timeout=timeout
