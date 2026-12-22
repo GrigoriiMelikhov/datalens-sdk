@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
@@ -11,7 +11,12 @@ from typing_extensions import Self
 from datalens_sdk.domain.entry_location import EntryLocation, collection_id_from_location, resolve_entry_location
 from datalens_sdk.domain.lakehouse_operation import LakehouseOperation, LakehouseTimestamp, _finite_number
 from datalens_sdk.domain.ports import LakehouseJobOperations
-from datalens_sdk.domain.specs.lakehouse_job import LakehouseJobCreateSpec
+from datalens_sdk.domain.specs.lakehouse_job import (
+    LakehouseJobCreateSpec,
+    LakehouseJobExecuteSpec,
+    required_string,
+    validate_resource_id,
+)
 from datalens_sdk.errors import (
     DataLensConfigurationError,
     DataLensError,
@@ -20,7 +25,6 @@ from datalens_sdk.errors import (
 )
 
 DEFAULT_JOB_READ_TIMEOUT = 30.0
-MAX_JOB_READ_ID_LENGTH = 50
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,20 +67,68 @@ class LakehouseJobCreationError(DataLensError):
     ) -> None:
         self.operation = operation
         self.operation_id = operation.id
+        self.operation_error_code = operation.error.code if operation.error else None
         super().__init__(f"{message} (operation {operation.id!r})")
 
 
-def _required(value: str, field: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise DataLensValidationError(f"{field} must be a non-empty string")
-    return value
+def _instance_id(operation: LakehouseOperation) -> str | None:
+    metadata = operation.metadata.get("metadata")
+    value = metadata.get("id") if isinstance(metadata, Mapping) else None
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
 
 
-def validate_read_id(value: str, field: str) -> str:
-    _required(value, field)
-    if len(value) > MAX_JOB_READ_ID_LENGTH:
-        raise DataLensValidationError(f"{field} must be at most {MAX_JOB_READ_ID_LENGTH} characters")
-    return value
+@dataclass(frozen=True, slots=True)
+class LakehouseJobExecution:
+    """An accepted launch. The JobInstance may still be running."""
+
+    job_instance_id: str
+    operation_id: str
+
+    @staticmethod
+    def ready(operation: LakehouseOperation) -> bool:
+        return operation.done or operation.error is not None or _instance_id(operation) is not None
+
+    @classmethod
+    def from_operation(cls, operation: LakehouseOperation) -> Self:
+        if operation.error is not None:
+            raise LakehouseJobExecutionError(operation, "Job execution failed")
+        instance_id = _instance_id(operation)
+        if instance_id is None:
+            raise LakehouseJobExecutionError(operation, "Missing JobInstance ID in Execute metadata")
+        return cls(job_instance_id=instance_id, operation_id=operation.id)
+
+
+class LakehouseJobExecutionError(DataLensError):
+    """Execution failed or the SDK could not check an accepted operation."""
+
+    def __init__(
+        self,
+        operation: LakehouseOperation | str,
+        message: str,
+    ) -> None:
+        self.operation = operation if isinstance(operation, LakehouseOperation) else None
+        self.operation_id = operation if isinstance(operation, str) else operation.id
+        self.job_instance_id = _instance_id(self.operation) if self.operation else None
+        error = self.operation.error if self.operation else None
+        self.operation_error_code = error.code if error else None
+        details = [f"operation {self.operation_id!r}"]
+        if self.job_instance_id:
+            details.append(f"JobInstance {self.job_instance_id!r}")
+        if error:
+            details.append(f"error code {error.code}")
+        super().__init__(f"{message} ({', '.join(details)})")
+
+
+class LakehouseJobSubmissionError(DataLensError):
+    """The server may have accepted the launch. Reuse the key for the same request."""
+
+    def __init__(self, idempotency_key: str) -> None:
+        self.idempotency_key = idempotency_key
+        super().__init__(
+            f"Cannot confirm Job submission. Retry the same launch with idempotency_key={idempotency_key!r}"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +153,27 @@ class LakehouseJob:
     files: tuple[LakehouseJobFile, ...]
     raw: Mapping[str, object] = field(repr=False)
     _operations: LakehouseJobOperations | None = field(default=None, repr=False, compare=False)
+
+    def execute(
+        self,
+        *,
+        compute_specifications: Sequence[str] | None = None,
+        arguments: Mapping[str, str] | None = None,
+        idempotency_key: str | None = None,
+        timeout: float = 30.0,
+    ) -> LakehouseJobExecution:
+        """Launch this Job and wait only for its JobInstance ID."""
+        if self._operations is None:
+            raise DataLensConfigurationError("Lakehouse Job is not bound to client operations")
+        return self._operations.execute_lakehouse_job(
+            LakehouseJobExecuteSpec.create(
+                job_id=self.id,
+                compute_specifications=compute_specifications,
+                arguments=arguments,
+                idempotency_key=idempotency_key,
+                timeout=timeout,
+            )
+        )
 
     def refresh(self, *, timeout: float = DEFAULT_JOB_READ_TIMEOUT) -> LakehouseJob:
         if self._operations is None:
@@ -128,7 +201,7 @@ class LakehouseJobListOptions:
         resolved = resolve_entry_location(
             location=location, installation="yacloud", allowed_kinds={"collection"}, context="Lakehouse Job listing"
         )
-        collection_id = validate_read_id(collection_id_from_location(resolved) or "", "collection")
+        collection_id = validate_resource_id(collection_id_from_location(resolved) or "", "collection")
         if type(page_size) is not int or not 1 <= page_size <= 100:
             raise DataLensValidationError("page_size must be an integer between 1 and 100")
         if page_token is not None and not isinstance(page_token, str):
@@ -157,9 +230,9 @@ class LakehouseJobCreate:
             raise DataLensValidationError("config must refer to a YAML file")
         self._spec = LakehouseJobCreateSpec(
             config=Path(config),
-            name=_required(name, "name"),
-            collection_id=_required(collection_id_from_location(resolved) or "", "collection ID"),
-            cloud_environment_id=_required(cloud_environment_id, "cloud_environment_id"),
+            name=required_string(name, "name"),
+            collection_id=required_string(collection_id_from_location(resolved) or "", "collection ID"),
+            cloud_environment_id=required_string(cloud_environment_id, "cloud_environment_id"),
         )
         self._operations = operations
 

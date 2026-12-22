@@ -399,6 +399,7 @@ Check for it before starting a new submission. A timeout while polling raises
 
 If the creation response is malformed, `InvalidResponseError.operation_id`
 holds the operation ID when available. Check that operation before resubmitting.
+If creation fails, `LakehouseJobCreationError.operation_error_code` contains the server error code.
 
 Use `build()` instead to receive a bound `LakehouseOperation` immediately after
 submission. Call its `wait()` and check `error` before reading `response`.
@@ -452,6 +453,57 @@ with DataLensClientYC() as client:
         for job in remaining:
             print(job.id)
 ```
+
+## Execute a Lakehouse Job
+
+On Yandex Cloud, start an existing Job by ID. The endpoint must support
+`executeLakehouseJob` and `getLakehouseOperation`. The bundled OpenAPI
+specification does not yet include `executeLakehouseJob`.
+
+```python
+from datalens_sdk import DataLensClientYC
+
+with DataLensClientYC() as client:
+    run = client.execute.lakehouse_job(job_id="<job-id>")
+    print(run.job_instance_id, run.operation_id)
+```
+
+If you already have a Job from `get` or `list`, call `job.execute()`.
+Both methods accept the same optional overrides for a single run.
+
+```python
+with DataLensClientYC() as client:
+    job = client.get.lakehouse_job(by_id="<job-id>")
+    run = job.execute(
+        compute_specifications=["c2-m8", "c4-m16"],
+        arguments={"epochs": "5", "batch_size": "64"},
+    )
+    print(run.job_instance_id, run.operation_id)
+```
+
+Omit overrides to use the saved configuration. A nonempty sequence replaces
+the compute preferences in order. The argument mapping replaces individual
+values. Use names matching `[A-Za-z_][A-Za-z0-9_]*` and nonblank string values.
+
+The SDK returns a `LakehouseJobExecution` as soon as the operation metadata
+includes the JobInstance ID. The run may still be in progress. To check it,
+call `client.get.lakehouse_operation(by_id=run.operation_id)` while the client
+is open.
+
+Submission retries and polling share a 30-second budget by default. Pass
+`timeout` in seconds to change it. The SDK generates a fresh UUID per launch
+and reuses it on transient submission failures. To supply your own key, pass
+`idempotency_key` as a hyphenated UUID string.
+
+- If submission is uncertain, `LakehouseJobSubmissionError.idempotency_key`
+  lets you retry the same Job and overrides in the same organization. Use a
+  new key for each independent run.
+- Once the operation ID is known, `DataLensOperationTimeoutError` exposes
+  `operation_id` and `last_operation`. Call `last_operation.refresh()` to
+  check again without resubmitting.
+- `LakehouseJobExecutionError` exposes `operation_id` and, when available,
+  `job_instance_id`, `operation_error_code` and the operation itself.
+  Inspect `operation.error` for the server message and details.
 
 ## Examples
 

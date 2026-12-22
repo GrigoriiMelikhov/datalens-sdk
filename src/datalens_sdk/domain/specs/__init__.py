@@ -4,7 +4,7 @@ from datalens_sdk.domain.specs.dashboard import DashboardCreateSpec
 from datalens_sdk.domain.specs.dataset import DatasetCreateSpec, DatasetUpdateSpec
 from datalens_sdk.domain.specs.editor_chart import EditorChartCreateSpec
 from datalens_sdk.domain.specs.folder import FolderCreateSpec, FolderUpdateSpec
-from datalens_sdk.domain.specs.lakehouse_job import LakehouseJobCreateSpec
+from datalens_sdk.domain.specs.lakehouse_job import LakehouseJobCreateSpec, LakehouseJobExecuteSpec
 from datalens_sdk.domain.specs.ql_chart import QLChartCreateSpec
 from datalens_sdk.domain.specs.spark_application import SparkApplicationCreateSpec
 from datalens_sdk.domain.specs.spark_cluster import SparkClusterCreateSpec
@@ -25,6 +25,7 @@ __all__ = [
     "FolderCreateSpec",
     "FolderUpdateSpec",
     "LakehouseJobCreateSpec",
+    "LakehouseJobExecuteSpec",
     "QLChartCreateSpec",
     "SparkApplicationCreateSpec",
     "SparkClusterCreateSpec",

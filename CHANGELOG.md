@@ -12,6 +12,9 @@
   `client.list.lakehouse_jobs(collection=...)` or resume from a page token.
   Job reads use the same HTTP session and response limits as Job creation.
   The configurable `timeout` defaults to 30 seconds per request.
+- Start an existing Yandex Cloud Job with `client.execute.lakehouse_job(job_id=...)`
+  or `job.execute()`. Override compute preferences and arguments for one run
+  and get the JobInstance and operation IDs as soon as both are available.
 
 ### Fixed
 

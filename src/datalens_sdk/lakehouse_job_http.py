@@ -22,6 +22,7 @@ from datalens_sdk._job_http_limits import (
     send_with_deadline,
 )
 from datalens_sdk.converter.lakehouse_job import FileUpload
+from datalens_sdk.domain.lakehouse_job import LakehouseJobSubmissionError
 from datalens_sdk.errors import (
     APIErrorContext,
     DataLensAPIError,
@@ -45,6 +46,7 @@ class JobRPC(Enum):
     LIST = ("listLakehouseJobs", None, None)
     PARSE = ("parseLakehouseJobConfig", None, None)
     CREATE = ("createLakehouseJob", 1.0, 16 << 20)
+    EXECUTE = ("executeLakehouseJob", 1.0, None)
     POLL = ("getLakehouseOperation", 2.0, None)
 
     def __init__(
@@ -100,15 +102,31 @@ class LakehouseJobHTTPClient:
     def _call_with_retry(self, request: _JobRequest) -> dict[str, object]:
         delay = request.rpc.initial_retry_delay
         attempt = 1
+        uncertain = False
         while True:
             try:
                 return self._attempt(request, attempt)
             except (DataLensTransportError, DataLensAPIError) as exc:
+                if request.rpc is JobRPC.EXECUTE:
+                    # A later rejection cannot rule out a launch on an earlier attempt.
+                    uncertain = uncertain or self._may_have_launched(exc)
+                    if not uncertain and delay is not None and delay >= request.deadline - time.monotonic():
+                        raise self._failure(exc) from None
                 if delay is None or not self._retryable(exc):
-                    raise self._failure(exc) from None
+                    failure = self._failure(exc)
+                    if uncertain:
+                        raise LakehouseJobSubmissionError(str(request.payload["idempotencyKey"])) from failure
+                    raise failure from None
             time.sleep(min(delay, remaining(request.deadline)))
             delay = min(2 * delay, 10.0)
             attempt += 1
+
+    @staticmethod
+    def _may_have_launched(error: DataLensTransportError | DataLensAPIError) -> bool:
+        if isinstance(error, (DataLensTransportError, InvalidResponseError)):
+            return True
+        status = error.context.status_code
+        return status == 408 or 500 <= status < 600
 
     def _attempt(
         self,
@@ -129,7 +147,7 @@ class LakehouseJobHTTPClient:
         raw = self._decode(request, response, attempt)
         # A complete operation received in time takes precedence over a timeout
         # during decoding. The waiter checks the deadline before the next poll.
-        if request.rpc not in (JobRPC.CREATE, JobRPC.POLL) or not response.is_success:
+        if request.rpc not in (JobRPC.CREATE, JobRPC.EXECUTE, JobRPC.POLL) or not response.is_success:
             remaining(request.deadline)
             return raw
         return self._operation_message(raw, response)
@@ -138,7 +156,7 @@ class LakehouseJobHTTPClient:
         client = self.connection.client
         limits = ResponseLimits(request.deadline, request.rpc.upload_challenge_max_bytes)
         headers = {"Accept-Encoding": "identity"}
-        if request.is_job_read:
+        if request.is_job_read or request.rpc in (JobRPC.EXECUTE, JobRPC.POLL):
             headers["Accept"] = "application/json"
         rpc = client.build_request(
             "POST",

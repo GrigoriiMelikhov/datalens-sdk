@@ -127,7 +127,10 @@ from datalens_sdk.domain.lakehouse_job import (
     LakehouseJobCreate,
     LakehouseJobCreated,
     LakehouseJobCreationError,
+    LakehouseJobExecution,
+    LakehouseJobExecutionError,
     LakehouseJobFile,
+    LakehouseJobSubmissionError,
 )
 from datalens_sdk.domain.lakehouse_operation import LakehouseOperation, LakehouseOperationError, LakehouseTimestamp
 from datalens_sdk.domain.license import (
@@ -410,7 +413,10 @@ __all__ = [
     "LakehouseJobCreate",
     "LakehouseJobCreated",
     "LakehouseJobCreationError",
+    "LakehouseJobExecution",
+    "LakehouseJobExecutionError",
     "LakehouseJobFile",
+    "LakehouseJobSubmissionError",
     "LakehouseOperation",
     "LakehouseOperationError",
     "LakehouseTimestamp",

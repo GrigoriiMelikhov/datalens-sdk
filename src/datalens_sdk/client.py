@@ -101,6 +101,7 @@ from datalens_sdk.domain.lakehouse_job import (
     DEFAULT_JOB_READ_TIMEOUT,
     LakehouseJob,
     LakehouseJobCreate,
+    LakehouseJobExecution,
     LakehouseJobListOptions,
 )
 from datalens_sdk.domain.lakehouse_operation import LakehouseOperation
@@ -164,6 +165,7 @@ from datalens_sdk.domain.spark_cluster import (
     SparkResourcePreset,
     SparkResourcePresetListOptions,
 )
+from datalens_sdk.domain.specs.lakehouse_job import LakehouseJobExecuteSpec
 from datalens_sdk.domain.sql_query import SqlQuery, SqlQueryCreate
 from datalens_sdk.domain.trino_cluster import (
     TrinoCluster,
@@ -834,6 +836,30 @@ class GetNamespace:
             lang=lang,
             theme=theme,
         )
+
+
+class YCExecuteNamespace:
+    def __init__(self, lakehouse_job_operations: LakehouseJobOperations) -> None:
+        self._lakehouse_job_operations = lakehouse_job_operations
+
+    def lakehouse_job(
+        self,
+        *,
+        job_id: str,
+        compute_specifications: Sequence[str] | None = None,
+        arguments: Mapping[str, str] | None = None,
+        idempotency_key: str | None = None,
+        timeout: float = 30.0,
+    ) -> LakehouseJobExecution:
+        """Launch a saved Job by ID and wait only for its JobInstance ID."""
+        spec = LakehouseJobExecuteSpec.create(
+            job_id=job_id,
+            compute_specifications=compute_specifications,
+            arguments=arguments,
+            idempotency_key=idempotency_key,
+            timeout=timeout,
+        )
+        return self._lakehouse_job_operations.execute_lakehouse_job(spec)
 
 
 def _require_job_operations(operations: LakehouseJobOperations | None) -> LakehouseJobOperations:
@@ -1593,6 +1619,7 @@ class DataLensClientYC(DataLensClientBase):
             lakehouse_operations=lakehouse_operation_service,
             dto_module=cast(LakehouseOperationDtoModule, dto_module),
         )
+        self.execute = YCExecuteNamespace(lakehouse_job_service)
         trino_cluster_service = TrinoClusterService(
             installation=self.INSTALLATION,
             api=TrinoClusterAPI(self._http),
@@ -1685,6 +1712,7 @@ class DataLensClientYC(DataLensClientBase):
         create: YCCreateNamespace[
             YacloudConnectionCreateFactory, YacloudSourceCreateFactory, YacloudEditorChartCreateFactory
         ]
+        execute: YCExecuteNamespace
         get: YCGetNamespace
         list: YCListNamespace
         licenses: LicensesNamespace

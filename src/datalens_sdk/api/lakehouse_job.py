@@ -12,6 +12,7 @@ from datalens_sdk.api.lakehouse_operation import LakehouseOperationService
 from datalens_sdk.converter.lakehouse_job import (
     FileUpload,
     create_payload,
+    execute_payload,
     file_declarations,
     file_uploads,
     get_payload,
@@ -25,13 +26,19 @@ from datalens_sdk.converter.lakehouse_operation import LakehouseOperationConvert
 from datalens_sdk.domain.lakehouse_job import (
     LakehouseJob,
     LakehouseJobCreationError,
+    LakehouseJobExecution,
+    LakehouseJobExecutionError,
     LakehouseJobListOptions,
-    validate_read_id,
+    LakehouseJobSubmissionError,
 )
 from datalens_sdk.domain.lakehouse_operation import LakehouseOperation, _finite_number
 from datalens_sdk.domain.navigation import Page, Pager
 from datalens_sdk.domain.ports import LakehouseJobOperations
-from datalens_sdk.domain.specs.lakehouse_job import LakehouseJobCreateSpec
+from datalens_sdk.domain.specs.lakehouse_job import (
+    LakehouseJobCreateSpec,
+    LakehouseJobExecuteSpec,
+    validate_resource_id,
+)
 from datalens_sdk.errors import (
     DataLensError,
     DataLensJobTimeoutError,
@@ -72,6 +79,13 @@ class LakehouseJobAPI:
         page_token: str | None,
     ) -> dict[str, object]:
         return self._read(JobRPC.LIST, list_payload(options, page_token), options.timeout)
+
+    def execute(
+        self,
+        payload: dict[str, object],
+        deadline: float,
+    ) -> dict[str, object]:
+        return self._client.call_rpc(JobRPC.EXECUTE, payload, deadline)
 
     def parse(
         self,
@@ -132,7 +146,7 @@ class LakehouseJobService(LakehouseJobOperations):
         *,
         timeout: float,
     ) -> LakehouseJob:
-        validate_read_id(job_id, "by_id")
+        validate_resource_id(job_id, "by_id")
         seconds = _finite_number(timeout, name="timeout", allow_zero=False)
         return to_job(self._api.get(job_id, seconds), self, rpc_action=JobRPC.GET.action)
 
@@ -154,6 +168,28 @@ class LakehouseJobService(LakehouseJobOperations):
                     return
 
         return Pager(load)
+
+    def execute_lakehouse_job(self, spec: LakehouseJobExecuteSpec) -> LakehouseJobExecution:
+        seconds = _finite_number(spec.timeout, name="timeout", allow_zero=False)
+        deadline = time.monotonic() + seconds
+        with job_credential_scope():
+            operation = self._execute(spec, deadline)
+            return LakehouseJobExecution.from_operation(self._wait(operation, deadline, executing=True))
+
+    def _execute(
+        self,
+        spec: LakehouseJobExecuteSpec,
+        deadline: float,
+    ) -> LakehouseOperation:
+        try:
+            raw = self._api.execute(execute_payload(spec), deadline)
+            return self._operation(raw, JobRPC.EXECUTE)
+        except InvalidResponseError as exc:
+            if exc.operation_id is not None:
+                raise LakehouseJobExecutionError(exc.operation_id, "Invalid Execute operation") from exc
+            raise LakehouseJobSubmissionError(spec.idempotency_key) from exc
+        except TimeoutError as exc:
+            raise LakehouseJobSubmissionError(spec.idempotency_key) from exc
 
     def create_lakehouse_job(
         self,
@@ -184,7 +220,7 @@ class LakehouseJobService(LakehouseJobOperations):
         with prepare_files(spec.config.parent, declarations, deadline, root_info=root_info) as files:
             payload = create_payload(spec, config, files.metadata)
             raw = self._submit(payload, files, deadline)
-        return self._operation(raw)
+        return self._operation(raw, JobRPC.CREATE)
 
     def _submit(
         self,
@@ -216,10 +252,10 @@ class LakehouseJobService(LakehouseJobOperations):
     def _operation(
         self,
         raw: dict[str, object],
+        rpc: JobRPC,
         *,
         expected_id: str | None = None,
     ) -> LakehouseOperation:
-        rpc = JobRPC.POLL if expected_id is not None else JobRPC.CREATE
         operation_id = self._validate_operation_id(raw.get("id"), expected_id, rpc)
         try:
             return LakehouseOperationConverter.to_operation(
@@ -252,10 +288,14 @@ class LakehouseJobService(LakehouseJobOperations):
         self,
         operation: LakehouseOperation,
         deadline: float,
+        *,
+        executing: bool = False,
     ) -> LakehouseOperation:
         timeout = max(0.0, deadline - time.monotonic())
         try:
             while not operation.done:
+                if executing and LakehouseJobExecution.ready(operation):
+                    break
                 time.sleep(min(1.0, remaining(deadline)))
                 operation = self._poll(operation.id, deadline)
         except TimeoutError as exc:
@@ -264,6 +304,8 @@ class LakehouseJobService(LakehouseJobOperations):
             ) from exc
         except Exception as exc:
             # Custom error transformers may return exceptions outside the SDK hierarchy.
+            if executing:
+                raise LakehouseJobExecutionError(operation, "Cannot check Job execution") from exc
             raise LakehouseJobCreationError(operation, "Cannot check Job creation") from exc
         return operation
 
@@ -278,4 +320,4 @@ class LakehouseJobService(LakehouseJobOperations):
             raise translate_invalid_response_error(
                 operation="getLakehouseOperation", reason="invalid operation ID"
             ) from None
-        return self._operation(self._api.poll(dto.to_payload(), deadline), expected_id=operation_id)
+        return self._operation(self._api.poll(dto.to_payload(), deadline), JobRPC.POLL, expected_id=operation_id)

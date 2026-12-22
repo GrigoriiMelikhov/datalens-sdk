@@ -33,7 +33,10 @@ from datalens_sdk import (
     LakehouseJobCreate,
     LakehouseJobCreated,
     LakehouseJobCreationError,
+    LakehouseJobExecution,
+    LakehouseJobExecutionError,
     LakehouseJobFile,
+    LakehouseJobSubmissionError,
     LakehouseOperation,
     LakehouseOperationError,
     LakehouseTimestamp,
@@ -259,6 +262,7 @@ def test_lakehouse_jobs_are_cloud_only() -> None:
         assert not hasattr(client.create, "lakehouse_job")
         assert not hasattr(client.get, "lakehouse_job")
         assert not hasattr(client.list, "lakehouse_jobs")
+        assert not hasattr(client, "execute")
 
 
 @pytest.mark.parametrize("name", ["../outside", "/absolute", "missing", ".", "escape", "inside/link", ""])
@@ -589,6 +593,10 @@ def test_wait_failure_reports_operation(
     with _client(handle) as client, pytest.raises(LakehouseJobCreationError) as error:
         _builder(client, config).build_and_wait()
     assert error.value.operation_id == "op"
+    if "error" in poll.json():
+        assert error.value.operation_error_code == 13
+    else:
+        assert error.value.operation_error_code is None
     assert "cloud-token" not in str(error.value)
 
 
@@ -1247,6 +1255,8 @@ def test_json_only_client_can_use_other_apis(config: Path) -> None:
             next(client.list.lakehouse_jobs(collection="collection").pages())
         with pytest.raises(DataLensConfigurationError, match="transport="):
             _builder(client, config).build()
+        with pytest.raises(DataLensConfigurationError, match="transport="):
+            client.execute.lakehouse_job(job_id="job-1")
         assert client.get.lakehouse_operation(by_id="op").done
 
 
@@ -2153,3 +2163,325 @@ def test_job_reads_validate_timeout_before_http(offline_client: DataLensClientYC
         offline_client.get.lakehouse_job(by_id="job", timeout=timeout)
     with pytest.raises(DataLensValidationError, match="timeout"):
         offline_client.list.lakehouse_jobs(collection="collection", timeout=timeout)
+
+
+_EXECUTE = "/rpc/executeLakehouseJob"
+_KEY = "123E4567-E89B-42D3-A456-426614174000"
+_LAUNCHING = {**_PENDING, "metadata": {"metadata": {"jobId": "job-1"}}}
+_RUNNING = {**_PENDING, "metadata": {"metadata": {"jobId": "job-1", "id": " instance ", "status": "EXECUTING"}}}
+
+
+@pytest.mark.parametrize(
+    ("specs", "arguments", "expected"),
+    [
+        (None, None, {}),
+        ([], {}, {}),
+        ([" c2-m8 ", "c4-m16"], None, {"computeSpecifications": ["c2-m8", "c4-m16"]}),
+        (None, {"_arg2": " type=a,b "}, {"arguments": [{"name": "_arg2", "value": " type=a,b "}]}),
+        (
+            ["c2-m8"],
+            {"epochs": "5", "filter": "type=a,b"},
+            {
+                "computeSpecifications": ["c2-m8"],
+                "arguments": [{"name": "epochs", "value": "5"}, {"name": "filter", "value": "type=a,b"}],
+            },
+        ),
+    ],
+)
+def test_execute_returns_ids_without_waiting_for_completion(
+    specs: list[str] | None,
+    arguments: dict[str, str] | None,
+    expected: dict[str, object],
+) -> None:
+    keys: set[str] = set()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == _EXECUTE
+        assert request.headers["accept"] == "application/json"
+        assert request.headers["authorization"] == "Bearer cloud-token"
+        assert request.headers["x-dl-org-id"] == "org"
+        assert "idempotency-key" not in request.headers
+        assert 0 < request.extensions["timeout"]["read"] <= 30
+        payload = json.loads(request.content)
+        key = payload.pop("idempotencyKey")
+        assert UUID(key).version == 4
+        keys.add(key)
+        assert payload == ({"jobId": "job-1", "overrides": expected} if expected else {"jobId": "job-1"})
+        return httpx.Response(200, json=_RUNNING)
+
+    with _client(handle) as client:
+        for _ in range(2):
+            result = client.execute.lakehouse_job(job_id="job-1", compute_specifications=specs, arguments=arguments)
+            assert result == LakehouseJobExecution(job_instance_id="instance", operation_id="op")
+    assert len(keys) == 2
+
+
+def test_execute_bound_job_polls_until_instance_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    polls = iter([httpx.Response(503), httpx.Response(200, json=_LAUNCHING), httpx.Response(200, json=_RUNNING)])
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.headers["accept"] == "application/json"
+        if request.url.path == "/rpc/getLakehouseJob":
+            return httpx.Response(200, json=_JOB)
+        if request.url.path == _EXECUTE:
+            assert json.loads(request.content) == {"jobId": "job-1", "idempotencyKey": _KEY}
+            return httpx.Response(200, json=_LAUNCHING)
+        assert request.url.path == _GET
+        assert json.loads(request.content) == {"operationId": "op"}
+        return next(polls)
+
+    shared = _shared_client(_WrappedClient, handle)
+    with shared, DataLensClientYC(http_client=shared) as client:
+        job = client.get.lakehouse_job(by_id="job-1")
+        assert job.execute(idempotency_key=_KEY) == LakehouseJobExecution("instance", "op")
+    assert isinstance(shared, _WrappedClient)
+    assert shared.observed == []
+    assert sleeps == [1, 2, 1]
+
+
+def test_execute_retries_identical_submission(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests: list[bytes] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == _EXECUTE
+        requests.append(request.content)
+        if len(requests) == 1:
+            return httpx.Response(503)
+        if len(requests) == 2:
+            raise httpx.ReadError("response lost")
+        return httpx.Response(200, json={**_RUNNING, "done": True})
+
+    with _client(handle) as client:
+        result = client.execute.lakehouse_job(job_id="job-1", arguments={"epochs": "5"})
+    assert result.job_instance_id == "instance"
+    assert requests == [requests[0]] * 3
+    assert sleeps == [1, 2]
+
+
+@pytest.mark.usefixtures("clock")
+@pytest.mark.parametrize("first", ["transport", "server", "timeout", "missing ID", "invalid JSON"])
+def test_uncertain_submission_can_be_replayed_with_reported_key(first: str) -> None:
+    requests: list[bytes] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request.content)
+        if len(requests) == 2:
+            return httpx.Response(200, json=_RUNNING)
+        if first == "transport":
+            raise httpx.ReadTimeout("response lost")
+        return {
+            "server": httpx.Response(503),
+            "timeout": httpx.Response(408),
+            "missing ID": httpx.Response(200, json={**_RUNNING, "id": " "}),
+            "invalid JSON": httpx.Response(200, content=b"{"),
+        }[first]
+
+    with _client(handle) as client:
+        with pytest.raises(LakehouseJobSubmissionError, match="idempotency_key") as error:
+            client.execute.lakehouse_job(job_id="job-1", timeout=0.5)
+        key = error.value.idempotency_key
+        assert key == json.loads(requests[0])["idempotencyKey"]
+        assert client.execute.lakehouse_job(job_id="job-1", idempotency_key=key).operation_id == "op"
+    assert requests[0] == requests[1]
+
+
+@pytest.mark.parametrize("first", [None, 429, 503, "lost"])
+def test_execute_rejection_after_retry(first: int | str | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    attempts = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1 and first is not None:
+            if isinstance(first, str):
+                raise httpx.ReadError("response lost")
+            return httpx.Response(first)
+        return httpx.Response(400, json={"message": "Missing files", "code": "BAD_JOB", "requestId": "req"})
+
+    with _client(handle) as client:
+        if first in (503, "lost"):
+            with pytest.raises(LakehouseJobSubmissionError) as error:
+                client.execute.lakehouse_job(job_id="job-1", idempotency_key=_KEY)
+            assert error.value.idempotency_key == _KEY
+            rejection = error.value.__cause__
+        else:
+            with pytest.raises(DataLensAPIError) as api_error:
+                client.execute.lakehouse_job(job_id="job-1", idempotency_key=_KEY)
+            rejection = api_error.value
+    assert isinstance(rejection, DataLensAPIError)
+    assert rejection.context.message == "Missing files"
+    assert rejection.context.request_id == "req"
+    assert rejection.context.code == "BAD_JOB"
+    assert attempts == (1 if first is None else 2)
+
+
+@pytest.mark.usefixtures("clock")
+@pytest.mark.parametrize("poll", [True, False])
+@pytest.mark.parametrize("instance", [True, False])
+def test_execute_operation_error_preserves_context(poll: bool, instance: bool) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if poll and request.url.path == _EXECUTE:
+            return httpx.Response(200, json=_LAUNCHING)
+        assert request.url.path == (_GET if poll else _EXECUTE)
+        operation = _RUNNING if instance else _LAUNCHING
+        return httpx.Response(
+            200, json={**operation, "done": instance, "error": {"code": 13, "message": "cloud-token"}}
+        )
+
+    with _client(handle) as client, pytest.raises(LakehouseJobExecutionError) as error:
+        client.execute.lakehouse_job(job_id="job-1")
+    assert error.value.operation_id == "op"
+    assert error.value.job_instance_id == ("instance" if instance else None)
+    assert error.value.operation_error_code == 13
+    assert error.value.operation is not None
+    assert error.value.operation.error is not None
+    assert error.value.operation.error.message == ""
+    assert "cloud-token" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {**_DONE, "metadata": {"id": "wrong-level"}},
+        {**_DONE, "metadata": {"metadata": {"id": " "}}},
+        {**_DONE, "metadata": []},
+        {**_DONE, "metadata": {"metadata": {"id": 123}}},
+    ],
+)
+def test_execute_requires_nested_instance_id(response: dict[str, object]) -> None:
+    with (
+        _client(lambda _: httpx.Response(200, json=response)) as client,
+        pytest.raises(LakehouseJobExecutionError) as err,
+    ):
+        client.execute.lakehouse_job(job_id="job-1")
+    assert err.value.operation_id == "op"
+
+
+@pytest.mark.usefixtures("clock")
+def test_execute_filters_previous_credentials_during_poll() -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _EXECUTE:
+            return httpx.Response(200, json=_LAUNCHING)
+        assert request.url.path == _GET
+        failure = {"code": 13, "message": "Backend error: execute-key"}
+        return httpx.Response(200, json={**_RUNNING, "error": failure})
+
+    with (
+        patch.object(StaticYCIAMAuthProvider, "get_headers", side_effect=_auth_headers("execute-key", "poll-key")),
+        _client(handle) as client,
+        pytest.raises(LakehouseJobExecutionError) as error,
+    ):
+        client.execute.lakehouse_job(job_id="job-1")
+    assert error.value.operation is not None
+    assert error.value.operation.error is not None
+    assert error.value.operation.error.message == ""
+    assert "execute-key" not in repr(error.value.operation.raw)
+
+
+@pytest.mark.usefixtures("clock")
+def test_execute_rejects_mismatched_poll_id() -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_LAUNCHING if request.url.path == _EXECUTE else {**_RUNNING, "id": "other"})
+
+    with _client(handle) as client, pytest.raises(LakehouseJobExecutionError) as error:
+        client.execute.lakehouse_job(job_id="job-1")
+    assert error.value.operation_id == "op"
+    assert isinstance(error.value.__cause__, InvalidResponseError)
+
+
+def test_rate_limit_alone_does_not_report_uncertain_submission() -> None:
+    with _client(lambda _: httpx.Response(429)) as client, pytest.raises(DataLensAPIError) as error:
+        client.execute.lakehouse_job(job_id="job-1", timeout=0.5)
+    assert error.value.context.status_code == 429
+
+
+@pytest.mark.usefixtures("clock")
+def test_execute_consumes_one_budget() -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _EXECUTE:
+            time.sleep(3)
+            return httpx.Response(200, json=_LAUNCHING)
+        assert request.url.path == _GET
+        assert request.extensions["timeout"]["read"] == 1.0
+        time.sleep(1)
+        return httpx.Response(200, json=_LAUNCHING)
+
+    with _client(handle) as client, pytest.raises(DataLensOperationTimeoutError) as error:
+        client.execute.lakehouse_job(job_id="job-1", timeout=5.0)
+    assert error.value.operation_id == "op"
+    assert time.monotonic() == 5.0
+
+
+@pytest.mark.usefixtures("clock")
+def test_execute_poll_timeout_keeps_refreshable_operation() -> None:
+    polls = iter([httpx.Response(200, json=_LAUNCHING), httpx.Response(503), httpx.Response(200, json=_RUNNING)])
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _EXECUTE:
+            return httpx.Response(200, json=_PENDING)
+        assert request.url.path == _GET
+        return next(polls)
+
+    with _client(handle) as client:
+        with pytest.raises(DataLensOperationTimeoutError) as error:
+            client.execute.lakehouse_job(job_id="job-1", timeout=3.0)
+        assert error.value.operation_id == "op"
+        assert error.value.last_operation.metadata == _LAUNCHING["metadata"]
+        assert error.value.last_operation.refresh().metadata == _RUNNING["metadata"]
+
+
+@pytest.mark.usefixtures("clock")
+def test_execute_preserves_timely_result_with_nullable_operation_fields() -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == _EXECUTE
+        assert request.extensions["timeout"]["read"] == 90
+        time.sleep(89)
+        return httpx.Response(200, json={**_RUNNING, "error": None, "response": None, "modifiedAt": None})
+
+    with _client(handle) as client, _delay_after_read("decode", _EXECUTE):
+        assert client.execute.lakehouse_job(job_id="job-1", timeout=90) == LakehouseJobExecution("instance", "op")
+    assert time.monotonic() == 91
+
+
+def test_execute_rejects_oversized_response_without_reading_body() -> None:
+    def fail_on_read() -> bytes:
+        raise AssertionError("oversized Execute response must not be read")
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        stream = _Stream(iter(fail_on_read, b""))
+        return httpx.Response(200, headers={"content-length": str((64 << 20) + 1)}, stream=stream)
+
+    with _client(handle) as client, pytest.raises(LakehouseJobSubmissionError) as error:
+        client.execute.lakehouse_job(job_id="job-1", idempotency_key=_KEY)
+    assert error.value.idempotency_key == _KEY
+    assert isinstance(error.value.__cause__, InvalidResponseError)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"job_id": " "},
+        {"job_id": "x" * 51},
+        {"compute_specifications": "c2-m8"},
+        {"compute_specifications": ["c2-m8", " "]},
+        {"arguments": ["name=value"]},
+        {"arguments": {"a-b": "5"}},
+        {"arguments": {"5": "x"}},
+        {"arguments": {"epochs": 5}},
+        {"arguments": {"epochs": "  "}},
+        {"idempotency_key": ""},
+        {"idempotency_key": _KEY.replace("-", "")},
+        {"idempotency_key": _KEY + "\n"},
+        {"idempotency_key": _KEY[:-1] + "z"},
+        {"timeout": 0},
+        {"timeout": float("inf")},
+    ],
+)
+def test_execute_validates_before_http(invalid: dict[str, Any]) -> None:
+    with _client(lambda _: pytest.fail("unexpected request")) as client, pytest.raises(DataLensValidationError):
+        client.execute.lakehouse_job(**{"job_id": "job-1", **invalid})

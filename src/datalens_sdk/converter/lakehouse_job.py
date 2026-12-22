@@ -9,7 +9,6 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 
 from datalens_sdk.domain.lakehouse_job import (
-    MAX_JOB_READ_ID_LENGTH,
     LakehouseJob,
     LakehouseJobFile,
     LakehouseJobListOptions,
@@ -18,10 +17,12 @@ from datalens_sdk.domain.lakehouse_operation import LakehouseTimestamp
 from datalens_sdk.domain.navigation import Page
 from datalens_sdk.domain.ports import LakehouseJobOperations
 from datalens_sdk.domain.specs.lakehouse_job import (
+    MAX_JOB_ID_LENGTH,
     JobFileDeclarations,
     JobFileMetadata,
     JobFilesMetadata,
     LakehouseJobCreateSpec,
+    LakehouseJobExecuteSpec,
 )
 from datalens_sdk.errors import translate_invalid_response_error
 
@@ -85,6 +86,18 @@ def file_declarations(raw: object) -> JobFileDeclarations:
         inputs=tuple(item.path for item in declarations.inputs),
         modules=tuple(item.path for item in declarations.modules),
     )
+
+
+def execute_payload(spec: LakehouseJobExecuteSpec) -> dict[str, object]:
+    payload: dict[str, object] = {"jobId": spec.job_id, "idempotencyKey": spec.idempotency_key}
+    overrides: dict[str, object] = {}
+    if spec.compute_specifications:
+        overrides["computeSpecifications"] = list(spec.compute_specifications)
+    if spec.arguments:
+        overrides["arguments"] = [{"name": name, "value": value} for name, value in spec.arguments.items()]
+    if overrides:
+        payload["overrides"] = overrides
+    return payload
 
 
 def create_payload(
@@ -170,7 +183,7 @@ class _Timestamp(BaseModel):
 
 
 class _Job(BaseModel):
-    id: str = Field(pattern=r"\S", max_length=MAX_JOB_READ_ID_LENGTH)
+    id: str = Field(pattern=r"\S", max_length=MAX_JOB_ID_LENGTH)
     name: str
     description: str = ""
     collection_id: str = Field(alias="collectionId")

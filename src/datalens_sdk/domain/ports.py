@@ -43,7 +43,7 @@ if TYPE_CHECKING:
         HtmlPageCreate,
         HtmlPageUpdate,
     )
-    from datalens_sdk.domain.lakehouse_job import LakehouseJob, LakehouseJobListOptions
+    from datalens_sdk.domain.lakehouse_job import LakehouseJob, LakehouseJobExecution, LakehouseJobListOptions
     from datalens_sdk.domain.lakehouse_operation import LakehouseOperation
     from datalens_sdk.domain.license import License, LicenseLimits, LicenseListOptions
     from datalens_sdk.domain.navigation import (
@@ -77,7 +77,7 @@ if TYPE_CHECKING:
         SparkResourcePreset,
         SparkResourcePresetListOptions,
     )
-    from datalens_sdk.domain.specs.lakehouse_job import LakehouseJobCreateSpec
+    from datalens_sdk.domain.specs.lakehouse_job import LakehouseJobCreateSpec, LakehouseJobExecuteSpec
     from datalens_sdk.domain.specs.raw_resource import (
         RawCreateSpec,
         RawReplaceSpec,
@@ -106,6 +106,8 @@ class LakehouseJobOperations(Protocol):
     ) -> LakehouseJob: ...
 
     def list_lakehouse_jobs(self, options: LakehouseJobListOptions) -> Pager[LakehouseJob]: ...
+
+    def execute_lakehouse_job(self, spec: LakehouseJobExecuteSpec) -> LakehouseJobExecution: ...
 
     def create_lakehouse_job(
         self,

@@ -50,6 +50,7 @@ from datalens_sdk import (
     LakehouseJob,
     LakehouseJobCreate,
     LakehouseJobCreated,
+    LakehouseJobExecution,
     LakehouseJobFile,
     LakehouseOperation,
     LakehouseOperationError,
@@ -1070,6 +1071,11 @@ def test_lakehouse_jobs_are_typed_for_yandex_cloud() -> None:
             job = client.get.lakehouse_job(by_id="job")
             assert_type(job, LakehouseJob)
             assert_type(job.refresh(), LakehouseJob)
+            assert_type(job.execute(arguments={"epochs": "5"}), LakehouseJobExecution)
+            result = client.execute.lakehouse_job(job_id="job", compute_specifications=["c2-m8"])
+            assert_type(result, LakehouseJobExecution)
+            assert_type(result.job_instance_id, str)
+            assert_type(result.operation_id, str)
             assert_type(job.created_at, LakehouseTimestamp)
             assert_type(job.files, tuple[LakehouseJobFile, ...])
             assert_type(job.files[0].size_bytes, int)
