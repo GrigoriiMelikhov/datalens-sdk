@@ -387,8 +387,8 @@ creation and polling. The first poll runs after one second. Transient errors
 double the delay up to ten seconds. A pending response resets it to one second.
 
 To customize Job requests, pass an HTTPX transport with `DataLensClientYC(transport=...)`.
-Job creation uses the HTTP session directly and bypasses `post_json` and
-`post_json_object` overrides. JSON-only clients cannot submit Jobs. The default
+Job creation and reads use the HTTP session directly and bypass `post_json` and
+`post_json_object` overrides. JSON-only clients cannot submit or read Jobs. The default
 upload transport respects `HTTPS_PROXY` and `NO_PROXY` for the storage host.
 
 If submission times out before the SDK receives an operation, it raises
@@ -429,6 +429,12 @@ with DataLensClientYC() as client:
 The pager accepts a collection ID or `EntryLocation.collection(...)` and
 fetches 10 Jobs per page by default. Set `page_size` to an integer from 1 to 100.
 Iteration follows continuation tokens even when a page has no Jobs.
+
+Each Get, refresh or page request makes one attempt with a 30-second timeout.
+Pass `timeout` in seconds to change it. Time spent processing a page does
+not count toward the next request. Expiration raises `DataLensJobTimeoutError`.
+A malformed response raises `InvalidResponseError`, including an empty HTTP
+body or a top-level JSON `null`.
 
 To read just one page, call `next(pager.pages())`. Resume with the same
 collection and page size if `page.next_page_token` is nonempty.
